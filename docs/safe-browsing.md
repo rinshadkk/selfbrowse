@@ -25,7 +25,7 @@ Selfbrowse is built so that letting a model drive a browser is as safe as we can
 | Approval before risky clicks | Buy, Pay, Delete, Send, sign-out; with nobody to ask, it refuses | `--confirm-risky` | `ConfirmRisky()` | `--block-risky` |
 | Injection watch | Flags page text that gives the model orders | `--watch-injection` | `InjectionWatch()` | `--watch-injection` |
 | Budgets | Stops a run past a token, time or dollar limit | `--max-tokens`, `--max-seconds` | `Budget(...)` | same flags; `browse` only |
-| See the exact request | Stops before each model call and shows what would be sent | `--review-payload` | `review_payload=` | n/a |
+| See the exact request | Stops before each model call and shows what would be sent; `--trace` records it | `--review-payload`, `--trace` | `review_payload=`, `trace=` | `--trace` (records; does not stop) |
 
 The desktop app fills saved details (My info) only on the website you give each one, and on any site when you give none.
 

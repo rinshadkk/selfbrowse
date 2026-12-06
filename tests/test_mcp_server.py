@@ -1,5 +1,6 @@
 """The MCP server, driven through a real MCP client against the fixture pages."""
 import asyncio
+import json
 import os
 import sys
 
@@ -304,3 +305,64 @@ def test_pii_kinds_flag():
     assert parse_args(["--pii-kinds", "all,passport_any"]).pii_kinds[-1] == "passport_any"
     with pytest.raises(SystemExit):
         parse_args(["--pii-kinds", "bogus"])
+
+
+def _trace_events(home):
+    files = list((home / "traces").glob("*.jsonl"))
+    assert len(files) == 1
+    return [json.loads(line) for line in files[0].read_text().splitlines()]
+
+
+def test_trace_records_what_the_assistant_is_sent_and_never_a_secret(served, site, tmp_path):
+    async def go():
+        cfg = ServerConfig(trace=True, home=str(tmp_path), secrets={"pw": "hunter2"}, secret_sites={"pw": "127.0.0.1"},
+                           allow_local=True, redact_pii=True)
+        async with Client(served(cfg)) as c:
+            await call(c, "browser_goto", url=site("shop.html"))
+            snap = text_of(await call(c, "browser_snapshot"))
+            await call(c, "browser_type", ref=ref_of(snap, "Password"), text="<secret:pw>")
+            return snap
+    snap = run(go())
+    events = _trace_events(tmp_path)
+    results = [e for e in events if e["type"] == "tool_result" and e["tool"] == "browser_snapshot"]
+    assert [e["type"] for e in events][:2] == ["server_start", "tool_call"]
+    assert results and results[0]["result"] == snap                  # exactly what the assistant received
+    assert "hunter2" not in json.dumps(events)
+    assert any(e["type"] == "tool_call" and e["tool"] == "browser_type" and "<secret:pw>" in e["args"]["text"] for e in events)
+
+
+def test_trace_hashes_keeps_no_page_text(served, site, tmp_path):
+    async def go():
+        async with Client(served(ServerConfig(trace_hashes=True, trace=True, home=str(tmp_path), allow_local=True))) as c:
+            await call(c, "browser_goto", url=site("shop.html"))
+            return text_of(await call(c, "browser_snapshot"))
+    snap = run(go())
+    raw = (next((tmp_path / "traces").glob("*.jsonl"))).read_text()
+    assert snap.splitlines()[0] not in raw and "sha256" in raw
+
+
+def test_no_trace_by_default(served, site, tmp_path):
+    async def go():
+        async with Client(served(ServerConfig(home=str(tmp_path), allow_local=True))) as c:
+            await call(c, "browser_goto", url=site("shop.html"))
+    run(go())
+    assert not (tmp_path / "traces").exists()
+
+
+def test_trace_flags_parse():
+    assert parse_args(["--trace"]).trace and not parse_args([]).trace
+    cfg = parse_args(["--trace-hashes"])
+    assert cfg.trace and cfg.trace_hashes
+
+
+def test_trace_includes_the_model_calls_made_by_browse(served, site, tmp_path):
+    llm = ScriptedLLM([("read", {}), ("done", {"success": True, "answer": "ok"})])
+
+    async def go():
+        cfg = ServerConfig(llm=llm, learn=False, allow_local=True, trace=True, home=str(tmp_path))
+        async with Client(served(cfg)) as c:
+            await call(c, "browser_goto", url=site("tabs_new.html"))
+            await call(c, "browse", task="Read the page")
+    run(go())
+    types = [e["type"] for e in _trace_events(tmp_path)]
+    assert "llm_request" in types and "run_end" in types and types.count("tool_call") >= 3
