@@ -263,6 +263,7 @@ class Vault:
         self._hosts: dict[str, set[str]] = {}
         self._counts: dict[str, int] = {}
         self._pattern: re.Pattern[str] | None = None
+        self._carried: set[tuple[str, str]] = set()    # (token, host) typed there by approval: not an origin
 
     def __len__(self) -> int:
         return len(self._by_token)
@@ -282,8 +283,28 @@ class Vault:
             self._token_of[key], self._by_token[name] = name, value
             self._pattern = None
         name = self._token_of[key]
-        self._hosts.setdefault(name, set()).add("*" if anywhere else _host(url))
+        if anywhere:
+            self._hosts.setdefault(name, set()).add("*")
+        else:
+            self._seen(name, url)
         return f"<{name}>"
+
+    def _seen(self, name: str, url: str) -> None:
+        """Note the site a value was read on. A site it only reached by one approved fill does not count, or reading
+        the filled form back would let the value be typed anywhere on that site without asking again."""
+        if (name, _host(url)) not in self._carried:
+            self._hosts.setdefault(name, set()).add(_host(url))
+
+    def elsewhere(self, text: str, url: str) -> "list[tuple[str, str, str]]":
+        """``(token, real value, sites it was read on)`` for each placeholder in ``text`` that may not be typed on
+        ``url``'s site without approval."""
+        _, refused = self.restore(text, url)
+        return [(n, self._by_token[n], ", ".join(sorted(h for h in self._hosts.get(n, ()) if h)))
+                for n in dict.fromkeys(refused)]
+
+    def unknown(self, text: str) -> list[str]:
+        """Placeholders in ``text`` that stand for nothing here, such as one left over from an earlier session."""
+        return [n for n in dict.fromkeys(re.findall(r"<([A-Z][A-Z0-9]*_\d+)>", text)) if n not in self._by_token]
 
     def remask(self, text: str, url: str = "") -> str:
         """Put tokens back over any value this vault already knows. Catches echoes, such as a text box
@@ -291,11 +312,11 @@ class Vault:
         for name, value in sorted(self._by_token.items(), key=lambda kv: -len(kv[1])):
             if len(value) >= 4 and value in text:
                 text = text.replace(value, f"<{name}>")
-                self._hosts.setdefault(name, set()).add(_host(url))
+                self._seen(name, url)
         return text
 
-    def restore(self, text: str, url: str | None = None) -> tuple[str, list[str]]:
-        """Swap tokens for real values. With ``url``, only for tokens seen on that site.
+    def restore(self, text: str, url: str | None = None, approved: "set[str] | tuple[str, ...]" = ()) -> tuple[str, list[str]]:
+        """Swap tokens for real values. With ``url``, only for tokens seen on that site, or named in ``approved``.
         Returns (text, tokens that were refused because they came from another site)."""
         if not self._by_token:
             return text, []
@@ -308,8 +329,10 @@ class Vault:
             name = m.group(1)
             hosts = self._hosts.get(name, ())
             if url is not None and "*" not in hosts and _host(url) not in hosts:
-                refused.append(name)
-                return m.group(0)
+                if name not in approved:
+                    refused.append(name)
+                    return m.group(0)
+                self._carried.add((name, _host(url)))
             return self._by_token[name]
         return self._pattern.sub(sub, text), refused
 
@@ -636,9 +659,9 @@ class Guards:
         for g in reversible:                                  # one numbering for every masking guardrail
             g.vault = self.vault
 
-    def restore(self, text: str, url: str | None = None) -> tuple[str, list[str]]:
+    def restore(self, text: str, url: str | None = None, approved: "set[str] | tuple[str, ...]" = ()) -> tuple[str, list[str]]:
         """Swap placeholders for the real values (see :class:`Vault`). No-op without a reversible guardrail."""
-        return self.vault.restore(text, url) if self.vault else (text, [])
+        return self.vault.restore(text, url, approved) if self.vault else (text, [])
 
     def note(self) -> str:
         return PLACEHOLDER_NOTE if self.vault else ""
