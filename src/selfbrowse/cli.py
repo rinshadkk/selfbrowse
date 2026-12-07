@@ -66,6 +66,9 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--no-restore", action="store_true",
                    help="with --redact-pii/--redact-presidio: mask for good as [email]. By default the model sees "
                         "<EMAIL_1>, the real value is typed back on the same site, and your answer shows the real values")
+    r.add_argument("--cross-site", choices=["block", "ask", "ask-browser"], default="block",
+                   help="with --redact-pii/--redact-presidio: a masked value about to be typed on another site is refused "
+                        "(block, default), or you are asked first: ask (in the terminal) or ask-browser (needs --headed)")
     r.add_argument("--review-payload", nargs="?", const="when-flagged", choices=["always", "when-flagged"], metavar="MODE",
                    help="stop and show the exact request before each model call. 'when-flagged' (the default if no mode is "
                         "given) stops only when something looks personal; 'always' stops every time. You send, send with the "
@@ -146,6 +149,13 @@ def main(argv: list[str] | None = None) -> int:
                              pii_kinds=_pii_kinds(args.pii_kinds, p))
     if args.no_restore and not (args.redact_pii or args.pii_kinds or args.redact_presidio):
         p.error("--no-restore needs --redact-pii or --redact-presidio")
+    if args.cross_site != "block":
+        if not (args.redact_pii or args.pii_kinds or args.redact_presidio):
+            p.error("--cross-site needs --redact-pii or --redact-presidio")
+        if args.no_restore or args.no_handoff:
+            p.error("--cross-site ask cannot be used with --no-restore or --no-handoff")
+        if args.cross_site == "ask-browser" and not args.headed:
+            p.error("--cross-site ask-browser needs --headed")
     try:
         for g in guards:
             getattr(g, "check_ready", lambda: None)()
@@ -182,7 +192,7 @@ def main(argv: list[str] | None = None) -> int:
                       learn=not args.no_learn, save_flow=args.save_flow, handoff=False if args.no_handoff else "auto", vision=args.vision, screenshots=args.screenshots, page_text=args.page_text, max_output_tokens=args.max_output_tokens, home=home,
                       on_step=show, guardrails=guards, allow_local=args.allow_local, sensitive=secrets, sensitive_sites=secret_sites, secrets_on_task_sites_only=True, files=args.file, trace=args.trace, show_prompts=args.show_prompts,
                       trace_content=not args.trace_hashes, otel=args.otel, otel_content=args.otel_content,
-                      review_payload=(args.review_payload or "").replace("-", "_") or None)
+                      review_payload=(args.review_payload or "").replace("-", "_") or None, cross_site=args.cross_site)
         started = time.perf_counter()
         try:
             result = agent.run()

@@ -44,6 +44,20 @@ Starting `selfbrowse-mcp` with no flags turns on only the fixed protections: web
 
 The flags work in both modes. `--block-risky` refuses and does not ask, because there is nobody to ask in a terminal.
 
+## Asking before a value goes to another site
+
+With `--redact-pii`, a masked value can be typed back only on the site it was read on. So reading a document on one site and filling a form on another is refused. `--cross-site ask` turns the refusal into a question for you:
+
+```bash
+selfbrowse-mcp --modes step --headed --redact-pii --cross-site ask
+```
+
+- **Where the question appears.** In your MCP client if it can show one (MCP elicitation). Otherwise in a new tab in the browser window, which shows the real value, where it was read and where it would go. `--cross-site ask-browser` always uses the window. With no way to ask, nothing is typed.
+- **Who answers.** You. The assistant cannot approve it, and it still sees only the placeholder, such as `<PASSPORT_1>`.
+- **What you approve.** That value on that page (host and path), for as long as the server runs. You can also allow every value from the same source on that page. Another page asks again.
+- **What to check.** The destination address. Anyone can make a form on a shared host such as `docs.google.com`.
+- **Limits.** Step tools only; `browse` still refuses. Only values that are masked are covered: anything left unmasked, such as names without Presidio, can be typed anywhere your other guardrails allow.
+
 ## Ready-made setups
 
 **1. Private: a local model reads the pages, the assistant sees only answers.**

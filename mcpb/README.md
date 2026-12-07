@@ -8,6 +8,7 @@ This folder is the [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) fo
 |---|---|
 | Protections (on) | `--redact-pii --watch-injection --block-risky` |
 | Mask every passport-shaped number (off) | `--pii-kinds all,passport_any` (needs selfbrowse 0.5.1; ignored with a warning on older versions) |
+| Ask before a masked value goes to another site (off) | `--cross-site ask` (needs a selfbrowse release that has it; ignored with a warning on older versions) |
 | Show the browser window (on) | `--headed` |
 | Allowed sites | `--allow-domain` for each |
 | Allow local addresses (off) | `--allow-local` |

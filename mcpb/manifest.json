@@ -39,6 +39,7 @@
         "SB_IDLE": "${user_config.idle_minutes}",
         "SB_LOCAL": "${user_config.allow_local}",
         "SB_PASSPORT_ANY": "${user_config.mask_all_passport_numbers}",
+        "SB_ASK_CROSS_SITE": "${user_config.ask_before_cross_site}",
         "ANTHROPIC_API_KEY": "${user_config.anthropic_api_key}",
         "OPENAI_API_KEY": "${user_config.openai_api_key}",
         "GEMINI_API_KEY": "${user_config.gemini_api_key}"
@@ -83,6 +84,13 @@
       "type": "boolean",
       "title": "Mask every passport-shaped number",
       "description": "Also mask numbers that look like a passport number when no passport label is near them. Safer for passports, but booking references and order numbers of the same shape are hidden too.",
+      "default": false,
+      "required": false
+    },
+    "ask_before_cross_site": {
+      "type": "boolean",
+      "title": "Ask me before a masked value goes to another site",
+      "description": "Without this, a value read on one site cannot be typed on another. With it, you are asked each time and Claude still does not see the value. Keep the browser window on.",
       "default": false,
       "required": false
     },

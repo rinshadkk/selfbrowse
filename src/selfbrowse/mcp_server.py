@@ -29,6 +29,7 @@ from typing import Any, Callable
 
 from selfbrowse import __version__
 from selfbrowse import guardrails as gr
+from selfbrowse.approve import Approvals, ask_in_browser
 from selfbrowse.browser import dialog_note
 from selfbrowse.handoff import detect_block
 
@@ -76,6 +77,7 @@ class ServerConfig:
     permissions: list[str] = field(default_factory=list)
     dialogs: str = "auto"
     home: str | None = None
+    cross_site: str = "block"             # a masked value typed on another site: block, ask, or ask-browser
     idle_close: float = 0                 # minutes without a tool call before the browser closes (0: never)
     _shared: dict = field(default_factory=dict, repr=False)   # guardrails that are costly to build
     allow_local: bool = False             # addresses on this computer or a private network
@@ -113,6 +115,7 @@ class BrowserSession:
         self._last_used = time.monotonic()
         self._busy = 0
         self._stopped = threading.Event()
+        self.approvals = Approvals()                          # what the person allowed on another site
         if cfg.idle_close > 0:
             threading.Thread(target=self._watch_idle, name="selfbrowse-idle", daemon=True).start()
 
@@ -273,6 +276,11 @@ class BrowserSession:
             return f"{notice}\nError: {msg}" if notice else f"Error: {msg}"
         return f"{result}\n--- page ---\n{self.state()}"
 
+    # approval for a value that would leave the site it was read on
+    def needs_approval(self, text: str) -> "tuple[str, list[tuple[str, str, str]]]":
+        """The page, and the values in ``text`` that would need the person's approval to be typed on it."""
+        return self.approvals.pending(self.guards.vault, text, self.browser.url) if self.guards.vault else ("", [])
+
     def substitute_secrets(self, text: str) -> str:
         def sub(m: re.Match) -> str:
             if m.group(1) not in self.cfg.secrets:
@@ -288,7 +296,12 @@ class BrowserSession:
             task, llm=c.llm or c.model, browser=self.browser, max_steps=max_steps, learn=c.learn,
             sensitive=c.secrets, sensitive_sites=c.secret_sites, secrets_on_task_sites_only=True, handoff=False, guardrails=c.guards(with_budget=True)[1:], allow_local=c.allow_local,
             files=c.files, page_text=c.page_text, home=c.home, restore_answer=False)   # the answer goes to the caller's model
-        res = agent.run()
+        try:
+            res = agent.run()
+        finally:                                  # a name detector is shared with the step tools: point it back
+            for g in self.guards.items:
+                if g.reversible:
+                    g.vault = self.guards.vault
         u = res.usage
         return {"success": res.success, "answer": res.output, "error": res.error, "steps": res.steps,
                 "calls": u.calls, "tokens": u.total_input + u.output_tokens, "url": self.browser.url}
@@ -297,18 +310,44 @@ class BrowserSession:
 def create_server(cfg: ServerConfig | None = None, *, browser: Any = None) -> Any:
     """Build the MCP server. ``browser`` lets tests (or embedders) bring their own Browser."""
     try:
-        from mcp.server.mcpserver import MCPServer                  # mcp 2.x
+        from mcp.server.mcpserver import Context, MCPServer         # mcp 2.x
         from mcp.server.mcpserver.exceptions import ToolError
     except ImportError:
         try:
-            from mcp.server.fastmcp import FastMCP as MCPServer     # mcp 1.x
+            from mcp.server.fastmcp import Context, FastMCP as MCPServer     # mcp 1.x
             from mcp.server.fastmcp.exceptions import ToolError
         except ImportError as exc:
             raise ImportError("The MCP server needs: pip install 'selfbrowse[mcp]'") from exc
 
+    from pydantic import BaseModel, Field                           # comes with mcp
+    globals()["Context"] = Context                                  # tool annotations are strings, resolved here
+
     cfg = cfg or ServerConfig()
     session = BrowserSession(cfg, browser)
-    mcp = MCPServer("selfbrowse", instructions=INSTRUCTIONS + (" " + gr.PLACEHOLDER_NOTE if session.guards.vault else ""))
+
+    async def approve(ctx: Any, page: str, items: "list[tuple[str, str, str]]") -> str:
+        """Ask the person. Returns "once", "all" or "no". The model has no part in the answer."""
+        names = ", ".join(f"<{n}> (read on {s})" for n, _, s in items)    # no real values: this goes to the client
+        caps = getattr(ctx, "client_capabilities", None) if ctx is not None else None
+        if cfg.cross_site == "ask" and getattr(caps, "elicitation", None) is not None:
+            class Approval(BaseModel):
+                everything_from_this_source: bool = Field(False, description="Also allow other values from the same "
+                                                          "site onto this page, without asking again")
+            try:
+                res = await ctx.elicit(f"Selfbrowse: type {names} into {page}? These came from another site.", Approval)
+            except Exception:
+                pass                                            # the client could not show it: try the window
+            else:
+                if res.action != "accept":
+                    return "no"
+                return "all" if res.data.everything_from_this_source else "once"
+        if not cfg.headed:
+            raise ToolError("This needs the person's approval, and there is no way to ask them: the client cannot show "
+                            "a question and there is no browser window (start the server with --headed).")
+        return await session.run(lambda: ask_in_browser(session.browser, items, page))
+    mcp = MCPServer("selfbrowse", instructions=INSTRUCTIONS + (" " + gr.PLACEHOLDER_NOTE if session.guards.vault else "")
+                    + (" Typing a placeholder on a different site is allowed: do it with browser_type, and the person is "
+                       "asked to approve it." if session.guards.vault and cfg.cross_site != "block" else ""))
     mcp.selfbrowse_session = session                                  # for tests and shutdown
 
     if "task" in cfg.modes:
@@ -343,10 +382,19 @@ def create_server(cfg: ServerConfig | None = None, *, browser: Any = None) -> An
             return await session.run(session.act, "click", {"ref": ref}, lambda b: b.click_ref(ref))
 
         @mcp.tool()
-        async def browser_type(ref: int, text: str, submit: bool = False) -> str:
+        async def browser_type(ref: int, text: str, submit: bool = False, ctx: Context = None) -> str:
             """Click element #ref and type text into it (replacing what is there). submit=true presses Enter after.
             Use <secret:NAME> for secrets stored on the server, and a placeholder such as <EMAIL_1> exactly as the
             page showed it (when the server masks personal data) to have the real value filled in."""
+            if cfg.cross_site != "block":
+                page, items = await session.run(session.needs_approval, text)
+                if items:
+                    choice = await approve(ctx, page, items)
+                    if choice == "no":
+                        return ("The person did not approve this, so nothing was typed. Leave the field empty and tell "
+                                "them; do not try another way.")
+                    session.approvals.allow(page, items, choice)
+
             def do(b: Any) -> str:
                 from selfbrowse.agent import secrets_refused       # no task here: only a tie or --allow-domain counts
                 if wrong := secrets_refused(text, b.url, cfg.secret_sites, cfg.secrets, [], session.guards):
@@ -358,10 +406,16 @@ def create_server(cfg: ServerConfig | None = None, *, browser: Any = None) -> An
                     real = session.substitute_secrets(text)
                 except KeyError as exc:
                     raise RuntimeError(f"Unknown secret {exc}. Available: {', '.join(cfg.secrets) or 'none'}.") from None
-                real, refused = session.guards.restore(real, b.url)
+                if session.guards.vault and (lost := session.guards.vault.unknown(text)):
+                    raise RuntimeError(f"{', '.join(lost)} is not a value this session holds, so nothing was typed. "
+                                       "Read the page it came from again.")
+                ok = session.approvals.approved(session.guards.vault, text, b.url) if session.guards.vault else ()
+                real, refused = session.guards.restore(real, b.url, ok)
                 if refused:
+                    hint = " The person running this server can let it ask them with --cross-site ask." \
+                        if cfg.cross_site == "block" else ""
                     raise RuntimeError(f"{', '.join(refused)} came from a different site than this page, so it is "
-                                       "not filled in here.")
+                                       f"not filled in here.{hint}")
                 b.click_ref(ref)
                 b.type_text(real, clear=True)
                 if submit:
@@ -443,6 +497,9 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
     p.add_argument("--headed", action="store_true", help="show the browser window (needed to get past a CAPTCHA yourself)")
     p.add_argument("--channel", help="use an installed browser: chrome or msedge")
     p.add_argument("--profile", help="folder to keep cookies and logins between runs")
+    p.add_argument("--cross-site", choices=["block", "ask", "ask-browser"], default="block",
+                   help="a masked value typed on a site it was not read on (step tools): block it (default), ask the person "
+                        "in the client or else the browser window, or ask in the browser window only")
     p.add_argument("--idle-close", type=float, default=0, metavar="MINUTES",
                    help="close the browser after MINUTES without a tool call; the next call opens it again (default: never)")
     p.add_argument("--stealth", action="store_true", help="use Patchright to reduce bot detection")
@@ -503,7 +560,7 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
         presidio_entities=[x.strip() for x in a.presidio_entities.split(",") if x.strip()], presidio_model=a.presidio_model, max_tokens=a.max_tokens, max_seconds=a.max_seconds,
         max_steps=a.max_steps, learn=not a.no_learn, page_text=a.page_text, modes=modes, secrets=secrets, files=list(a.file),
         permissions=[x.strip() for x in a.permissions.split(",") if x.strip()], dialogs=a.dialogs, allow_local=a.allow_local,
-        home=os.environ.get("SELFBROWSE_HOME"), idle_close=max(a.idle_close, 0))
+        home=os.environ.get("SELFBROWSE_HOME"), idle_close=max(a.idle_close, 0), cross_site=a.cross_site)
 
 
 def _pii_kinds(value: str, p: argparse.ArgumentParser) -> "tuple[str, ...] | None":
