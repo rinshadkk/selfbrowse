@@ -26,11 +26,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable
-from urllib.parse import urlparse
 
 from selfbrowse import __version__
 from selfbrowse import guardrails as gr
-from selfbrowse.approve import ask_in_browser
+from selfbrowse.approve import Approvals, ask_in_browser
 from selfbrowse.browser import dialog_note
 from selfbrowse.handoff import detect_block
 
@@ -116,8 +115,7 @@ class BrowserSession:
         self._last_used = time.monotonic()
         self._busy = 0
         self._stopped = threading.Event()
-        self._allowed: set[tuple[str, str]] = set()          # (token, page) the person approved
-        self._allowed_from: set[tuple[str, str]] = set()     # (source sites, page) approved for every value
+        self.approvals = Approvals()                          # what the person allowed on another site
         if cfg.idle_close > 0:
             threading.Thread(target=self._watch_idle, name="selfbrowse-idle", daemon=True).start()
 
@@ -279,30 +277,9 @@ class BrowserSession:
         return f"{result}\n--- page ---\n{self.state()}"
 
     # approval for a value that would leave the site it was read on
-    def _page_key(self) -> str:
-        u = urlparse(self.browser.url)
-        return f"{u.netloc}{u.path}"
-
     def needs_approval(self, text: str) -> "tuple[str, list[tuple[str, str, str]]]":
         """The page, and the values in ``text`` that would need the person's approval to be typed on it."""
-        if not self.guards.vault:
-            return "", []
-        page = self._page_key()
-        return page, [i for i in self.guards.vault.elsewhere(text, self.browser.url)
-                      if (i[0], page) not in self._allowed and (i[2], page) not in self._allowed_from]
-
-    def allow(self, page: str, items: "list[tuple[str, str, str]]", choice: str) -> None:
-        self._allowed.update((name, page) for name, _, _ in items)
-        if choice == "all":
-            self._allowed_from.update((source, page) for _, _, source in items)
-
-    def approved_here(self, text: str) -> set[str]:
-        """Placeholders in ``text`` approved for the page open right now (it may have moved since the question)."""
-        if not self.guards.vault:
-            return set()
-        page = self._page_key()
-        return {name for name, _, source in self.guards.vault.elsewhere(text, self.browser.url)
-                if (name, page) in self._allowed or (source, page) in self._allowed_from}
+        return self.approvals.pending(self.guards.vault, text, self.browser.url) if self.guards.vault else ("", [])
 
     def substitute_secrets(self, text: str) -> str:
         def sub(m: re.Match) -> str:
@@ -416,7 +393,7 @@ def create_server(cfg: ServerConfig | None = None, *, browser: Any = None) -> An
                     if choice == "no":
                         return ("The person did not approve this, so nothing was typed. Leave the field empty and tell "
                                 "them; do not try another way.")
-                    session.allow(page, items, choice)
+                    session.approvals.allow(page, items, choice)
 
             def do(b: Any) -> str:
                 from selfbrowse.agent import secrets_refused       # no task here: only a tie or --allow-domain counts
@@ -432,7 +409,8 @@ def create_server(cfg: ServerConfig | None = None, *, browser: Any = None) -> An
                 if session.guards.vault and (lost := session.guards.vault.unknown(text)):
                     raise RuntimeError(f"{', '.join(lost)} is not a value this session holds, so nothing was typed. "
                                        "Read the page it came from again.")
-                real, refused = session.guards.restore(real, b.url, session.approved_here(text))
+                ok = session.approvals.approved(session.guards.vault, text, b.url) if session.guards.vault else ()
+                real, refused = session.guards.restore(real, b.url, ok)
                 if refused:
                     hint = " The person running this server can let it ask them with --cross-site ask." \
                         if cfg.cross_site == "block" else ""

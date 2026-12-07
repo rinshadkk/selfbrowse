@@ -174,3 +174,87 @@ def test_vault_approval_does_not_widen_where_a_value_may_go():
 
 def test_flag():
     assert parse_args([]).cross_site == "block" and parse_args(["--cross-site", "ask"]).cross_site == "ask"
+
+
+# ── the command line and Python API ──────────────────────────────────────────────
+
+def agent_fill(monkeypatch, answer, window=False, **kw):
+    """The same two pages, driven by BrowseAgent. ``answer`` is what the person types in the terminal."""
+    from selfbrowse import BrowseAgent, approve
+    from tests.conftest import ScriptedLLM
+
+    asked, typed = [], {}
+
+    class Terminal:
+        def isatty(self):
+            return answer is not None
+
+        def readline(self):
+            return answer + "\n"
+
+    monkeypatch.setattr(approve.sys, "stdin", Terminal())
+    monkeypatch.setattr("select.select", lambda r, w, x, t=None: (asked.append(1) or r, [], []) if r and isinstance(r[0], Terminal) else ([], [], []))
+    browser = Browser()
+    browser.start()
+    if window:
+        browser.headless = False                     # stands in for --headed; the test browser stays hidden
+    context = browser.page.context
+    context.route("https://source.test/**", lambda r: r.fulfill(content_type="text/html", body=SOURCE))
+    context.route("https://form.test/**", lambda r: r.fulfill(content_type="text/html", body=FORM))
+
+    class LLM(ScriptedLLM):
+        def complete(self, **call):
+            if self.script and self.script[0][0] == "done":
+                typed["a"] = value(browser)
+            if self.script and self.script[0][0] == "type":
+                snap = browser.snapshot().text
+                self.script[0] = ("type", {**self.script[0][1], "ref": ref_of(snap, "Passport")})
+            return super().complete(**call)
+
+    llm = LLM([("goto", {"url": "https://source.test/pdf"}), ("read", {}), ("goto", {"url": "https://form.test/apply"}),
+               ("type", {"ref": 0, "text": "<PASSPORT_1>"}), ("done", {"success": True, "answer": "ok"})])
+    try:
+        BrowseAgent("copy it", llm=llm, browser=browser, learn=False, allow_local=True,
+                    guardrails=[gr.RedactPII()], **kw).run()
+    finally:
+        browser.close()
+    return typed["a"], len(asked), str(llm.seen)
+
+
+@pytest.mark.parametrize("mode, answer, filled, questions", [
+    ("block", "y", "", 0), ("ask", "y", "N9003156", 1), ("ask", "a", "N9003156", 1),
+    ("ask", "", "", 1), ("ask", "n", "", 1), ("ask", None, "", 0),
+])
+def test_agent_asks_in_the_terminal(monkeypatch, mode, answer, filled, questions):
+    got, asked, model_saw = agent_fill(monkeypatch, answer, cross_site=mode)
+    assert (got, asked) == (filled, questions)
+    assert "N9003156" not in model_saw
+
+
+def test_agent_asks_your_own_handler_without_the_value(monkeypatch):
+    requests = []
+    got, _, _ = agent_fill(monkeypatch, None, cross_site="ask", handoff=lambda r: requests.append(r) or True)
+    assert got == "N9003156" and len(requests) == 1
+    assert "<PASSPORT_1>" in requests[0].reason and "N9003156" not in requests[0].reason
+
+
+@pytest.mark.parametrize("button, filled", [("once", "N9003156"), ("no", "")])
+def test_agent_asks_in_the_browser_window(monkeypatch, button, filled):
+    from playwright.sync_api import Page
+    real = Page.wait_for_function
+
+    def click_then_wait(page, expression, **kw):
+        if "__choice" in expression:
+            page.click(f"#{button}")
+        return real(page, expression, **kw)
+
+    monkeypatch.setattr(Page, "wait_for_function", click_then_wait)
+    got, _, _ = agent_fill(monkeypatch, None, window=True, cross_site="ask")
+    assert got == filled
+
+
+def test_cli_cross_site_needs_masking(capsys):
+    from selfbrowse.cli import main
+    with pytest.raises(SystemExit):
+        main(["--cross-site", "ask", "do it"])
+    assert "needs --redact-pii" in capsys.readouterr().err
