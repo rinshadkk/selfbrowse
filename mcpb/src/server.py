@@ -40,6 +40,12 @@ def build_args() -> list[str]:
         else:
             print("warning: masking every passport-shaped number needs selfbrowse 0.5.1 or later; ignoring the setting.",
                   file=sys.stderr)
+    if _on("SB_ASK_CROSS_SITE"):
+        if _supports_cross_site():
+            args += ["--cross-site", "ask"]
+        else:
+            print("warning: asking before a value goes to another site needs a newer selfbrowse; ignoring the setting, "
+                  "so such values stay blocked.", file=sys.stderr)
     for site in _get("SB_ALLOW").replace(" ", ",").split(","):
         if site:
             args += ["--allow-domain", site]
@@ -67,6 +73,14 @@ def _minutes(value: str) -> float:
         return max(float(value), 0.0)
     except ValueError:
         return 0.0
+
+
+def _supports_cross_site() -> bool:
+    import importlib.util
+    try:
+        return importlib.util.find_spec("selfbrowse.approve") is not None
+    except ImportError:
+        return False
 
 
 def _supports_pii_kinds() -> bool:

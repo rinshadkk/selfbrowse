@@ -43,6 +43,7 @@ selfbrowse trace show <id|latest> [--full]   timeline of a run (--full adds prom
 | `--presidio-entities LIST` | which Presidio entities to mask, e.g. `PERSON,EMAIL_ADDRESS,LOCATION` |
 | `--presidio-model NAME` | spaCy model for Presidio (default `en_core_web_sm`; `en_core_web_lg` finds more names) |
 | `--no-restore` | with a redaction flag: mask for good as `[email]`. Nothing keeps the value, the model cannot type it, and the answer stays masked |
+| `--cross-site ask` | with a redaction flag: ask you before a masked value is typed on a site it was not read on, instead of refusing. `ask-browser` asks in the window (needs `--headed`) ([details](personal-data.md#asking-on-the-command-line)) |
 | `--watch-injection` | warn on instruction-like page text and confirm risky actions |
 | `--max-tokens N` / `--max-seconds S` | stop a run that goes over |
 | `--no-learn` | do not read or write site knowledge |

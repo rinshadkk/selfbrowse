@@ -14,6 +14,7 @@ from selfbrowse.flow import FlowError, FlowRecorder, resolve_flow_path, save_flo
 from selfbrowse.guardrails import Action, AllowedDomains, Block, Confirm, Guardrail, Guards, PublicOnly, RunState, SafeUrls, _host, hostname, hosts_in_text
 from selfbrowse.knowledge import SiteKnowledge, domain_of
 from selfbrowse.llm import LLM, LLMError, make_llm
+from selfbrowse.approve import Approvals, ask_in_browser, ask_in_terminal
 from selfbrowse.handoff import Handler, HandoffRequest, detect_block, terminal_handler
 from selfbrowse.prompts import FULL_READ_CHARS, HUMAN_RULE, KEEP_READS, OLD_PAGE, OLD_READ, PAGE_SEP, READ_PREFIX, SYSTEM, date_note
 from selfbrowse.tools import build_tools, extract_text_tool_call, looks_like_junk, normalize_args
@@ -136,6 +137,9 @@ class BrowseAgent:
         restore_answer: put the real values back into the final answer you get (default True; the model
             never sees them, and the recorded steps stay masked). Pass False if you forward the answer to
             another model or a log.
+        cross_site: what to do when a masked value is about to be typed on a site it was not read on.
+            ``"block"`` (default) refuses. ``"ask"`` asks you in the terminal, or in the browser window if there is
+            no terminal (a ``handoff=`` callable of yours is asked instead). ``"ask-browser"`` asks in the window.
         save_flow: write the whole run as a *flow* when it succeeds, so it can be replayed with no model
             (``selfbrowse flow run NAME``). A bare name like ``kayak-fares`` goes to ``<home>/flows/``; a path
             (anything with a folder or ``.json``) is used as given. Typed values become parameters; secrets stay as names.
@@ -167,6 +171,7 @@ class BrowseAgent:
         review_payload: "str | bool | None" = None,
         on_review: "Callable[[Any], Any] | None" = None,
         restore_answer: bool = True,
+        cross_site: str = "block",
         handoff: "str | bool | Handler" = "auto",
         max_handoffs: int = 3,
         guardrails: "list[Guardrail] | None" = None,
@@ -211,6 +216,10 @@ class BrowseAgent:
         self.sites = {k: site for k, v in (sensitive_sites or {}).items() if k in self.sensitive and (site := normalize_site(v))}
         self._named_sites = sites_in_text(task) if secrets_on_task_sites_only else None
         self.restore_answer = restore_answer
+        if cross_site not in ("block", "ask", "ask-browser"):
+            raise ValueError('cross_site must be "block", "ask" or "ask-browser"')
+        self.cross_site = cross_site
+        self._approvals = Approvals()
         self.on_step = on_step
         self._notes_shown = False
         self._step_usage = Usage()
@@ -871,6 +880,39 @@ class BrowseAgent:
         """Secrets in ``text`` that must not be typed on the page at ``url``, as ``(name, why)``."""
         return secrets_refused(text, url, self.sites, self.sensitive, self._named_sites, self.guards)
 
+    def _ask_cross_site(self, text: str) -> "str | None":
+        """Ask the person about values from another site. A message means nothing may be typed."""
+        page, items = self._approvals.pending(self.guards.vault, text, self.browser.url)
+        if not items:
+            return None
+        names = ", ".join(f"<{n}>" for n, _, _ in items)
+        self._trace("guardrail", guardrail="CrossSite", decision="confirm", reason=f"{names} to {page}")
+        choice = None
+        if self._handoff_opt is not False:
+            window = not getattr(self.browser, "headless", True)
+            if self.cross_site == "ask" and callable(self._handoff_opt):
+                sources = ", ".join(sorted({s for _, _, s in items}))
+                try:
+                    reason = f"Type {names}, read on {sources}, into this other site?"
+                    choice = "once" if self._handoff_opt(HandoffRequest("confirm", reason, self.browser.url)) else "no"
+                except Exception:
+                    choice = "no"
+            else:
+                if self.cross_site == "ask":
+                    choice = ask_in_terminal(items, page)
+                if choice is None and window:
+                    choice = ask_in_browser(self.browser, items, page)
+        self._trace("handoff", kind="confirm", reason=f"cross-site {names}", url=self.browser.url,
+                    resumed=choice in ("once", "all"))
+        if choice is None:
+            return (f"Blocked: {names} came from a different site than this page, and no person is available to "
+                    "approve it. Do not look for another way to type it.")
+        if choice == "no":
+            return ("The person did not approve this, so nothing was typed. Leave the field empty and say so; do not "
+                    "try another way.")
+        self._approvals.allow(page, items, choice)
+        return None
+
     def _substitute_secrets(self, text: str) -> str:
         def sub(m: re.Match) -> str:
             if m.group(1) not in self.sensitive:
@@ -897,7 +939,16 @@ class BrowseAgent:
                     text = self._substitute_secrets(str(a["text"]))
                 except KeyError as exc:
                     return f"Unknown secret {exc}. Available: {', '.join(self.sensitive) or 'none'}.", False
-                text, refused = self.guards.restore(text, b.url)
+                approved: set[str] = set()
+                if vault := self.guards.vault:
+                    if lost := vault.unknown(str(a["text"])):
+                        return (f"Blocked: {', '.join(lost)} is not a value this run holds, so nothing was typed. "
+                                "Read the page it came from again."), False
+                    if self.cross_site != "block":
+                        if no := self._ask_cross_site(str(a["text"])):
+                            return no, False
+                        approved = self._approvals.approved(vault, str(a["text"]), b.url)
+                text, refused = self.guards.restore(text, b.url, approved)
                 if refused:
                     return (f"Blocked: {', '.join(refused)} came from a different site than this page, so it is not "
                             "filled in here. Type a value you were given, or ask the person."), False
