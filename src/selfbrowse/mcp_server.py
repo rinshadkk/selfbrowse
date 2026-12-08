@@ -18,6 +18,7 @@ from pathlib import Path
 
 import argparse
 import asyncio
+import functools
 import os
 import re
 import sys
@@ -82,6 +83,8 @@ class ServerConfig:
     _shared: dict = field(default_factory=dict, repr=False)   # guardrails that are costly to build
     allow_local: bool = False             # addresses on this computer or a private network
     llm: Any = None                       # a ready-made model object (tests, embedding); wins over ``model``
+    trace: bool = False                   # record what the server returns and what `browse` sends its model
+    trace_hashes: bool = False            # ... as sizes and hashes, not text
 
     def guards(self, *, with_budget: bool) -> list[gr.Guardrail]:
         guards = gr.build_guards(
@@ -118,6 +121,17 @@ class BrowserSession:
         self.approvals = Approvals()                          # what the person allowed on another site
         if cfg.idle_close > 0:
             threading.Thread(target=self._watch_idle, name="selfbrowse-idle", daemon=True).start()
+        self.tracer = None
+        if cfg.trace or cfg.trace_hashes:
+            from selfbrowse import _about
+            from selfbrowse.trace import Tracer
+            home = Path(cfg.home or os.environ.get("SELFBROWSE_HOME") or Path.home() / _about.HOME_DIRNAME)
+            self.tracer = Tracer(home / "traces", content=not cfg.trace_hashes)    # one file for the whole server run
+            self.trace("server_start", modes=list(cfg.modes), version=__version__)
+
+    def trace(self, type: str, **data: Any) -> None:
+        if self.tracer:
+            self.tracer.event(type, **data)
 
     async def run(self, fn: Callable[..., Any], *args: Any) -> Any:
         def call() -> Any:
@@ -295,7 +309,8 @@ class BrowserSession:
         agent = BrowseAgent(
             task, llm=c.llm or c.model, browser=self.browser, max_steps=max_steps, learn=c.learn,
             sensitive=c.secrets, sensitive_sites=c.secret_sites, secrets_on_task_sites_only=True, handoff=False, guardrails=c.guards(with_budget=True)[1:], allow_local=c.allow_local,
-            files=c.files, page_text=c.page_text, home=c.home, restore_answer=False)   # the answer goes to the caller's model
+            files=c.files, page_text=c.page_text, home=c.home, restore_answer=False,   # the answer goes to the caller's model
+            trace=self.tracer or False)
         try:
             res = agent.run()
         finally:                                  # a name detector is shared with the step tools: point it back
@@ -350,8 +365,27 @@ def create_server(cfg: ServerConfig | None = None, *, browser: Any = None) -> An
                        "asked to approve it." if session.guards.vault and cfg.cross_site != "block" else ""))
     mcp.selfbrowse_session = session                                  # for tests and shutdown
 
+    def tool(**kw: Any) -> Callable[[Callable[..., Any]], Any]:
+        """``mcp.tool``, plus a trace of each call and of exactly what is handed back to the assistant."""
+        def deco(fn: Callable[..., Any]) -> Any:
+            if not session.tracer:
+                return mcp.tool(**kw)(fn)
+
+            @functools.wraps(fn)
+            async def traced(*a: Any, **k: Any) -> Any:
+                session.trace("tool_call", tool=fn.__name__, args={n: v for n, v in k.items() if n != "ctx"})   # ctx is the client connection
+                try:
+                    out = await fn(*a, **k)
+                except Exception as exc:
+                    session.trace("tool_result", tool=fn.__name__, result=f"error: {exc}", error=True)
+                    raise
+                session.trace("tool_result", tool=fn.__name__, result=out)
+                return out
+            return mcp.tool(**kw)(traced)
+        return deco
+
     if "task" in cfg.modes:
-        @mcp.tool()
+        @tool()
         async def browse(task: str, max_steps: int | None = None) -> str:
             """Do a whole task in a real browser and return the answer. Selfbrowse runs its own model, so you do not
             see the pages. Say what to do and what to report, e.g. "Open example.com and tell me the heading"."""
@@ -366,22 +400,22 @@ def create_server(cfg: ServerConfig | None = None, *, browser: Any = None) -> An
             return f"{r['answer']}\n\n{meta}"
 
     if "step" in cfg.modes:
-        @mcp.tool()
+        @tool()
         async def browser_snapshot() -> str:
             """The current page as a numbered list of what can be clicked or typed (#N). Start here."""
             return await session.run(session.state)
 
-        @mcp.tool()
+        @tool()
         async def browser_goto(url: str) -> str:
             """Open a URL."""
             return await session.run(session.act, "goto", {"url": url}, lambda b: f"opened {b.goto(url)}")
 
-        @mcp.tool()
+        @tool()
         async def browser_click(ref: int) -> str:
             """Click element #ref from the latest page list."""
             return await session.run(session.act, "click", {"ref": ref}, lambda b: b.click_ref(ref))
 
-        @mcp.tool()
+        @tool()
         async def browser_type(ref: int, text: str, submit: bool = False, ctx: Context = None) -> str:
             """Click element #ref and type text into it (replacing what is there). submit=true presses Enter after.
             Use <secret:NAME> for secrets stored on the server, and a placeholder such as <EMAIL_1> exactly as the
@@ -423,13 +457,13 @@ def create_server(cfg: ServerConfig | None = None, *, browser: Any = None) -> An
                 return f'typed "{text[:60]}"' + (" and pressed Enter" if submit else "")
             return await session.run(session.act, "type", {"ref": ref, "text": text, "submit": submit}, do)
 
-        @mcp.tool()
+        @tool()
         async def browser_select(ref: int, option: str) -> str:
             """Choose an option in a dropdown (a combobox, native or custom) by its text. A custom one is opened for you."""
             return await session.run(session.act, "select", {"ref": ref, "option": option},
                                      lambda b: b.select_ref(ref, option))
 
-        @mcp.tool()
+        @tool()
         async def browser_drag(ref: int, to: int) -> str:
             """Drag element #ref and drop it on element #to (mouse events, so HTML5 and script-driven drag and drop run)."""
             return await session.run(session.act, "drag", {"ref": ref, "to": to}, lambda b: b.drag_ref(ref, to))
@@ -438,29 +472,29 @@ def create_server(cfg: ServerConfig | None = None, *, browser: Any = None) -> An
             allowed = {Path(f).expanduser().resolve() for f in cfg.files}
             names = ", ".join(sorted(f.name for f in allowed))
 
-            @mcp.tool(description=f"Attach one of the allowed files to file input #ref (or to the button that opens a file picker). Allowed: {names}.")
+            @tool(description=f"Attach one of the allowed files to file input #ref (or to the button that opens a file picker). Allowed: {names}.")
             async def browser_upload(ref: int, file: str) -> str:
                 match = [f for f in allowed if file in (f.name, str(f))]
                 if len(match) != 1:
                     raise ToolError(f'"{file}" is not a file you may upload. Allowed: {names}.')
                 return await session.run(session.act, "upload", {"ref": ref, "file": match[0].name}, lambda b: b.upload_ref(ref, str(match[0])))
 
-        @mcp.tool()
+        @tool()
         async def browser_press(key: str) -> str:
             """Press a key: Enter, Escape, Tab, ArrowDown, ctrl+a ..."""
             return await session.run(session.act, "press", {"key": key}, lambda b: b.press(key))
 
-        @mcp.tool()
+        @tool()
         async def browser_scroll(direction: str = "down") -> str:
             """Scroll the page "down" or "up", then call browser_read to see the text now on screen."""
             return await session.run(session.act, "scroll", {"direction": direction}, lambda b: b.scroll(direction))
 
-        @mcp.tool()
+        @tool()
         async def browser_back() -> str:
             """Go back one page."""
             return await session.run(session.act, "back", {}, lambda b: b.back())
 
-        @mcp.tool()
+        @tool()
         async def browser_read(full: bool = False) -> str:
             """The text visible on screen (use when the answer is text rather than a control).
             full=true returns the whole page instead, up to about 12000 characters: for a long list or table."""
@@ -469,17 +503,17 @@ def create_server(cfg: ServerConfig | None = None, *, browser: Any = None) -> An
                 return "Visible text:\n" + session.guards.page(b.visible_text(12000, whole=True) if full else b.visible_text(), b.url)
             return await session.run(do)
 
-        @mcp.tool()
+        @tool()
         async def browser_find(text: str, nth: int = 1) -> str:
             """Scroll to text on the page and show what is around it. nth=2 jumps to the next match."""
             return await session.run(session.act, "find", {"text": text, "nth": nth}, lambda b: b.find_text(text, nth))
 
-        @mcp.tool()
+        @tool()
         async def browser_switch_tab(index: int) -> str:
             """Switch to another open tab by its number (see [tabs: ...] in the page list)."""
             return await session.run(session.act, "switch_tab", {"index": index}, lambda b: b.switch_tab(index))
 
-        @mcp.tool()
+        @tool()
         async def browser_close_tab(index: int | None = None) -> str:
             """Close a tab (default: the current one) and return to the previous one."""
             return await session.run(session.act, "close_tab", {"index": index}, lambda b: b.close_tab(index))
@@ -510,6 +544,9 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
     p.add_argument("--cloud-region", metavar="REGION", help="AWS region for --cloud agentcore")
     p.add_argument("--cloud-browser", metavar="ID", help="AgentCore browser id (default: aws.browser.v1)")
     p.add_argument("--max-steps", type=int, default=100, help="step limit for `browse` (default 100)")
+    p.add_argument("--trace", action="store_true",
+                   help="record every tool call and exactly what is returned to the assistant (and `browse`'s model calls) to ~/.selfbrowse/traces/")
+    p.add_argument("--trace-hashes", action="store_true", help="like --trace, but store sizes and hashes instead of text")
     p.add_argument("--page-text", type=int, default=0, metavar="N", help="also send up to N characters of on-screen text with each page list")
     p.add_argument("--permissions", default="", metavar="LIST",
                    help="grant browser permissions to every site, comma-separated (default: none)")
@@ -558,7 +595,7 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
         allow_domains=a.allow_domain, block_domains=a.block_domain, block_risky=a.block_risky,
         redact_pii=a.redact_pii, pii_kinds=_pii_kinds(a.pii_kinds, p), watch_injection=a.watch_injection, presidio=a.redact_presidio, restore=not a.no_restore,
         presidio_entities=[x.strip() for x in a.presidio_entities.split(",") if x.strip()], presidio_model=a.presidio_model, max_tokens=a.max_tokens, max_seconds=a.max_seconds,
-        max_steps=a.max_steps, learn=not a.no_learn, page_text=a.page_text, modes=modes, secrets=secrets, files=list(a.file),
+        max_steps=a.max_steps, learn=not a.no_learn, page_text=a.page_text, modes=modes, trace=a.trace or a.trace_hashes, trace_hashes=a.trace_hashes, secrets=secrets, files=list(a.file),
         permissions=[x.strip() for x in a.permissions.split(",") if x.strip()], dialogs=a.dialogs, allow_local=a.allow_local,
         home=os.environ.get("SELFBROWSE_HOME"), idle_close=max(a.idle_close, 0), cross_site=a.cross_site)
 
@@ -581,10 +618,14 @@ def main(argv: list[str] | None = None) -> int:
     except (ImportError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    if server.selfbrowse_session.tracer:
+        print(f"[selfbrowse-mcp] trace: {server.selfbrowse_session.tracer.path}", file=sys.stderr)
     try:
         server.run("stdio")
     finally:
         server.selfbrowse_session.close()
+        if server.selfbrowse_session.tracer:
+            server.selfbrowse_session.tracer.close()
     return 0
 
 

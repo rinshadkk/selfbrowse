@@ -47,4 +47,4 @@ Each run gets its own folder with `step-01.jpg`, `step-02.jpg` and so on, and an
 - **The model never gets these images.** This is separate from `--vision`, which sends pictures to the model and costs tokens.
 - **They are not redacted.** A screenshot shows the page as it really is: names, emails and anything the agent typed, even a password that is hidden everywhere else. The folder is created private to your user (mode 700). Do not share or commit it without looking, and avoid `--screenshots` on pages with data you would not want stored.
 - **A picture that cannot be taken** (the page just closed, or a pop-up is blocking capture) leaves a gap, marked in `index.html`; the run carries on.
-- The MCP server does not save screenshots.
+- The MCP server does not save screenshots. It has its own `--trace`, which records each tool call and exactly what was returned to the assistant; see [MCP server](mcp.md#see-what-is-sent-trace).

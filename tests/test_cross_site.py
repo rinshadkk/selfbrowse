@@ -258,3 +258,14 @@ def test_cli_cross_site_needs_masking(capsys):
     with pytest.raises(SystemExit):
         main(["--cross-site", "ask", "do it"])
     assert "needs --redact-pii" in capsys.readouterr().err
+
+
+def test_approval_still_asks_with_trace_on_and_the_trace_never_holds_the_value(pages, tmp_path):
+    # --trace wraps every tool; the wrapper must still hand browser_type the client connection it asks through
+    make, _ = pages
+    server = make(cross_site="ask", trace=True, home=str(tmp_path))
+    asked, seen = fill(server, answers=[yes()])
+    session = server.selfbrowse_session
+    assert len(asked) == 1 and session._pool.submit(lambda: value(session.browser)).result() == "N9003156"
+    trace = "".join(p.read_text() for p in (tmp_path / "traces").glob("*.jsonl"))
+    assert '"browser_type"' in trace and "<PASSPORT_1>" in trace and "N9003156" not in trace
