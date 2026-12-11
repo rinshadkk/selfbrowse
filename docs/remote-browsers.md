@@ -25,6 +25,22 @@ browser = Browser(cdp_url="wss://...", cdp_headers={"x-api-key": "..."})
 BrowseAgent("...", llm="anthropic:claude-sonnet-5-5", browser=browser).run()
 ```
 
+### Attach to an existing Cloudbrowser browser
+
+[Cloudbrowser](https://cloudbrowser.tv/browser-in-browser) runs a Chrome desktop that its owner can inspect in a signed-in browser console. Create a dedicated browser for the task (rather than attaching to a personal signed-in profile), start it, and create a private CDP control link using the provider's [connection guide](https://cloudbrowser.tv/docs/connections). Selfbrowse does not create or manage that browser.
+
+Supply the complete WSS URL in `SELFBROWSE_CDP_URL` through your private environment. A CDP control link is a credential with control over the browser, even if you only intend to read from it. Do not include it in a prompt, source file, command history, or shared logs. With a harmless test page already open in the first tab, you can check the connection without making a model call:
+
+```python
+import os
+from selfbrowse import Browser
+
+with Browser(cdp_url=os.environ["SELFBROWSE_CDP_URL"]) as browser:
+    print(browser.title)
+```
+
+The `with` block disconnects the client; it does not pause or delete the provider's browser. You can inspect that same desktop in the signed-in console. A running browser can be attached again; pausing it will disconnect CDP clients, and website sessions can still expire. When you finish a disposable test, revoke its CDP link and delete the browser through the provider. If you intend to keep a prepared browser, pause it explicitly instead and manage its link separately. No additional Live View share link is needed for the owner.
+
 ## Amazon Bedrock AgentCore Browser
 
 ```bash
